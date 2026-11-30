@@ -1,4 +1,4 @@
-export type UploadJobState = "QUEUED" | "UPLOADING" | "COMPLETED" | "ERROR";
+export type UploadJobState = "QUEUED" | "UPLOADING" | "FINALIZING" | "COMPLETED" | "ERROR";
 
 export type UploadJob = {
   id: string;
@@ -8,10 +8,11 @@ export type UploadJob = {
   progress: number;
   state: UploadJobState;
   error?: string;
+  recovery?: { file: File; retry: () => void };
 };
 
 export function isUploadInProgress(jobs: Array<Pick<UploadJob, "state">>) {
-  return jobs.some((job) => job.state === "QUEUED" || job.state === "UPLOADING");
+  return jobs.some((job) => job.state === "QUEUED" || job.state === "UPLOADING" || job.state === "FINALIZING");
 }
 
 export function getUploadBatchState(jobs: Array<Pick<UploadJob, "state">>) {

@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useUploadManager } from "~/components/UploadManager";
 import {
+  createRecordingBlob,
   getSupportedRecordingMimeType,
   getWebcamFileExtension,
   MAX_WEBCAM_RECORDING_SECONDS,
-  normalizeWebcamMimeType,
   WEBCAM_VIDEO_CONSTRAINTS,
 } from "~/utils/webcam";
 
@@ -27,10 +27,8 @@ function formatDuration(seconds: number) {
 export function WebcamRecorder({ orderCode, customerName, onClose, onUploadComplete }: WebcamRecorderProps) {
   const { enqueueUploads } = useUploadManager();
   const liveVideoRef = useRef<HTMLVideoElement>(null);
-  const reviewVideoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const recordedUrlRef = useRef<string | null>(null);
   const elapsedRef = useRef(0);
@@ -90,30 +88,45 @@ export function WebcamRecorder({ orderCode, customerName, onClose, onUploadCompl
     }
 
     setError(null);
-    chunksRef.current = [];
+    const chunks: Blob[] = [];
     elapsedRef.current = 0;
     setElapsedSeconds(0);
     const preferredMimeType = getSupportedRecordingMimeType();
+    function failRecording(message: string) {
+      if (timerRef.current) window.clearInterval(timerRef.current);
+      recorderRef.current = null;
+      stopStream();
+      setStatus("requesting");
+      setError(message);
+    }
+
     let recorder: MediaRecorder;
     try {
       recorder = new MediaRecorder(stream, { mimeType: preferredMimeType });
     } catch {
-      recorder = new MediaRecorder(stream);
+      try {
+        recorder = new MediaRecorder(stream);
+      } catch {
+        failRecording("Perekaman tidak tersedia. Periksa kamera dan mikrofon lalu coba lagi.");
+        return;
+      }
     }
 
     recorderRef.current = recorder;
     recorder.ondataavailable = (event) => {
-      if (event.data.size > 0) chunksRef.current.push(event.data);
+      if (event.data.size > 0) chunks.push(event.data);
     };
     recorder.onerror = () => {
-      if (timerRef.current) window.clearInterval(timerRef.current);
-      setStatus("ready");
-      setError("Perekaman gagal. Periksa kamera dan mikrofon lalu coba lagi.");
+      if (recorderRef.current === recorder) failRecording("Perekaman gagal. Periksa kamera dan mikrofon lalu coba lagi.");
     };
     recorder.onstop = () => {
+      if (recorderRef.current !== recorder) return;
       if (timerRef.current) window.clearInterval(timerRef.current);
-      const mimeType = normalizeWebcamMimeType(recorder.mimeType || preferredMimeType);
-      const blob = new Blob(chunksRef.current, { type: mimeType });
+      const blob = createRecordingBlob(chunks, recorder.mimeType || preferredMimeType);
+      if (!blob) {
+        failRecording("Rekaman kosong. Periksa kamera dan mikrofon lalu rekam ulang.");
+        return;
+      }
       const url = URL.createObjectURL(blob);
       if (recordedUrlRef.current) URL.revokeObjectURL(recordedUrlRef.current);
       recordedUrlRef.current = url;
@@ -123,7 +136,12 @@ export function WebcamRecorder({ orderCode, customerName, onClose, onUploadCompl
       stopStream();
       recorderRef.current = null;
     };
-    recorder.start(250);
+    try {
+      recorder.start(250);
+    } catch {
+      failRecording("Perekaman gagal dimulai. Periksa kamera dan mikrofon lalu coba lagi.");
+      return;
+    }
     setStatus("recording");
     timerRef.current = window.setInterval(() => {
       elapsedRef.current += 1;
@@ -143,15 +161,14 @@ export function WebcamRecorder({ orderCode, customerName, onClose, onUploadCompl
 
   function uploadRecording() {
     if (!recordedBlob) return;
-    const mimeType = normalizeWebcamMimeType(recordedBlob.type);
+    const mimeType = recordedBlob.type;
     const extension = getWebcamFileExtension(mimeType);
     const file = new File([recordedBlob], `webcam-${Date.now()}.${extension}`, { type: mimeType });
     setStatus("uploading");
-    enqueueUploads(orderCode, [file], onUploadComplete);
+    enqueueUploads(orderCode, [file], { onComplete: onUploadComplete, keepRecordingOnError: true });
     onClose();
   }
 
-  const isBusy = status === "requesting" || status === "recording" || status === "uploading";
   return <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#25231f]/45 p-4" role="dialog" aria-modal="true" aria-labelledby="webcam-recorder-title">
     <section className="w-full max-w-2xl rounded-3xl border border-[#e6ded2] bg-[#fffdfa] p-6 shadow-2xl">
       <div className="flex items-start justify-between gap-4">
@@ -164,12 +181,12 @@ export function WebcamRecorder({ orderCode, customerName, onClose, onUploadCompl
       </div>
 
       <div className="mt-5 overflow-hidden rounded-2xl bg-[#171614]">
-        {status === "review" && recordedUrl ? <video ref={reviewVideoRef} className="aspect-video w-full object-contain" src={recordedUrl} controls playsInline /> : <video ref={liveVideoRef} className="aspect-video w-full object-contain" autoPlay muted playsInline />}
+        {status === "review" && recordedUrl ? <video className="aspect-video w-full object-contain" src={recordedUrl} controls playsInline /> : <video ref={liveVideoRef} className="aspect-video w-full object-contain" autoPlay muted playsInline />}
       </div>
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm">
         <span className={`status-pill ${status === "recording" ? "status-waiting" : "status-ready"}`}>
-          {status === "requesting" ? "Meminta izin perangkat" : status === "recording" ? "Sedang merekam" : status === "review" ? "Preview rekaman" : status === "uploading" ? "Menyiapkan upload" : "Siap merekam"}
+          {error ? "Perlu dicoba lagi" : status === "requesting" ? "Meminta izin perangkat" : status === "recording" ? "Sedang merekam" : status === "review" ? "Preview rekaman" : status === "uploading" ? "Menyiapkan upload" : "Siap merekam"}
         </span>
         <span className="font-mono text-[#84796c]">{formatDuration(elapsedSeconds)} / 01:00</span>
       </div>

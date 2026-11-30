@@ -27,6 +27,11 @@ export function normalizeWebcamMimeType(mimeType: string) {
   return baseMimeType === "video/mp4" ? "video/mp4" : "video/webm";
 }
 
+export function createRecordingBlob(chunks: Blob[], mimeType: string) {
+  const blob = new Blob(chunks, { type: normalizeWebcamMimeType(mimeType) });
+  return blob.size ? blob : null;
+}
+
 export function getWebcamFileExtension(mimeType: string) {
   return normalizeWebcamMimeType(mimeType) === "video/mp4" ? "mp4" : "webm";
 }

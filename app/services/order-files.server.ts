@@ -62,54 +62,78 @@ function isMissingFfmpegError(error: unknown) {
   return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "ENOENT");
 }
 
-async function transcodeWebmToMp4(input: { orderId: number; orderCode: string; sourceKey: string; originalName: string; sortOrder: number; orderStatus: "WAITING_UPLOAD" | "PROCESSING_FILTER" | "READY" | "DELIVERED" }) {
+async function transcodeWebmToMp4(sourceKey: string, outputKey: string) {
   const temporaryDirectory = await mkdtemp(`${tmpdir()}/poosefilm-video-`);
   const inputPath = `${temporaryDirectory}/input.webm`;
   const outputPath = `${temporaryDirectory}/output.mp4`;
-  const outputKey = buildOrderStorageKey(input.orderCode, toMp4FileName(input.originalName));
 
   try {
-    await writeFile(inputPath, await getObjectBuffer(input.sourceKey));
+    await writeFile(inputPath, await getObjectBuffer(sourceKey));
     try {
       await execFileAsync(process.env.FFMPEG_PATH || "ffmpeg", buildFfmpegArguments(inputPath, outputPath), { maxBuffer: 10 * 1024 * 1024, windowsHide: true });
     } catch (error) {
       if (isMissingFfmpegError(error)) throw new Error("FFmpeg belum terpasang atau tidak ada di PATH server.");
+      console.error("Konversi WebM gagal:", sourceKey, error instanceof Error ? error.message.slice(-2000) : error);
       throw new Error("Video gagal dikonversi ke MP4.");
     }
 
     const outputBody = await readFile(outputPath);
     await putObject({ key: outputKey, body: outputBody, contentType: "video/mp4" });
-    try {
-        const file = await prisma.$transaction(async (transaction) => {
-          const finalFile = await transaction.orderFile.create({ data: { orderId: input.orderId, originalName: toMp4FileName(input.originalName), storageKey: outputKey, contentType: "video/mp4", mediaType: "VIDEO", sizeBytes: BigInt(outputBody.byteLength), sortOrder: input.sortOrder } });
-          if (input.orderStatus === "WAITING_UPLOAD") await transaction.order.update({ where: { id: input.orderId }, data: { status: "READY" } });
-          return finalFile;
-        });
-      try {
-        await deleteObjectIfPresent(input.sourceKey);
-      } catch (error) {
-        console.error("Gagal membersihkan video WebM sementara dari R2:", error);
-      }
-      return file;
-    } catch (error) {
-      await deleteObjectIfPresent(outputKey);
-      throw error;
-    }
+    return outputBody.byteLength;
   } finally {
     await rm(temporaryDirectory, { recursive: true, force: true });
   }
 }
 
-export async function completeOrderFile(input: { orderCode: string; key: string; originalName: string; contentType: string; sizeBytes: number }, user: AuthUser) {
+type OrderUpload = { orderCode: string; key: string; originalName: string; contentType: string; sizeBytes: number };
+type UploadOrder = NonNullable<Awaited<ReturnType<typeof getOrderByCode>>>;
+
+async function completeVideoFile(input: OrderUpload, order: UploadOrder) {
+  const convert = input.contentType === "video/webm";
+  const storageKey = convert ? `${input.key}.mp4` : input.key;
+  const existing = order.files.find((file) => file.storageKey === storageKey);
+  if (existing) return existing;
+
+  try {
+    let sizeBytes = input.sizeBytes;
+    if (convert) sizeBytes = await transcodeWebmToMp4(input.key, storageKey);
+    else await assertObjectExists(storageKey);
+
+    const file = await prisma.$transaction(async (transaction) => {
+      const result = await transaction.orderFile.create({
+        data: {
+          orderId: order.id, storageKey, sizeBytes: BigInt(sizeBytes), sortOrder: order.files.length,
+          originalName: convert ? toMp4FileName(input.originalName) : input.originalName.trim(),
+          contentType: convert ? "video/mp4" : input.contentType, mediaType: "VIDEO",
+        },
+      });
+      if (order.status === "WAITING_UPLOAD") {
+        await transaction.order.updateMany({ where: { id: order.id, status: "WAITING_UPLOAD" }, data: { status: "READY" } });
+      }
+      return result;
+    });
+    if (convert) {
+      await deleteObjectIfPresent(input.key).catch((error) => console.error("Gagal membersihkan video WebM sementara dari R2:", error));
+    }
+    return file;
+  } catch (error) {
+    // A concurrent completion can commit and remove the source while this request is reading it.
+    const saved = await prisma.orderFile.findUnique({ where: { orderId_storageKey: { orderId: order.id, storageKey } } });
+    if (saved) return saved;
+    throw error;
+  }
+}
+
+export async function completeOrderFile(input: OrderUpload, user: AuthUser) {
   assertStaff(user);
   const order = await getOrderByCode(input.orderCode);
   if (!order) throw new Error("Order tidak ditemukan.");
   if (!input.key.startsWith(`orders/${order.code}/`)) throw new Error("Storage key tidak sesuai order.");
   const media = validateMediaInput(input);
+  if (media.mediaType === "VIDEO") return completeVideoFile(input, order);
   await assertObjectExists(input.key);
-  if (input.contentType === "video/webm") return transcodeWebmToMp4({ orderId: order.id, orderCode: order.code, sourceKey: input.key, originalName: input.originalName, sortOrder: order.files.length, orderStatus: order.status });
   const file = await prisma.orderFile.create({ data: { orderId: order.id, originalName: input.originalName.trim(), storageKey: input.key, contentType: input.contentType, mediaType: media.mediaType, sizeBytes: BigInt(input.sizeBytes), sortOrder: order.files.length } });
-  if (media.mediaType === "IMAGE" && order.filterSnapshots.length) {
+  if (order.filterSnapshots.length) {
     await enqueueImageRenderJob(file.id);
   } else if (order.status === "WAITING_UPLOAD") {
     await prisma.order.update({ where: { id: order.id }, data: { status: "READY" } });
