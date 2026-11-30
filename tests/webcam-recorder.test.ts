@@ -3,9 +3,16 @@ import { resolve } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { MAX_WEBCAM_RECORDING_SECONDS, getSupportedRecordingMimeType, normalizeWebcamMimeType, WEBCAM_VIDEO_CONSTRAINTS } from "~/utils/webcam";
+import { createRecordingBlob, MAX_WEBCAM_RECORDING_SECONDS, getSupportedRecordingMimeType, normalizeWebcamMimeType, WEBCAM_VIDEO_CONSTRAINTS } from "~/utils/webcam";
 
 describe("webcam recorder", () => {
+  it("rejects an empty capture before offering a preview", async () => {
+    expect(createRecordingBlob([], "video/webm")).toBeNull();
+    const blob = createRecordingBlob([new Blob(["video"])], "video/webm;codecs=vp9,opus");
+    expect(blob?.type).toBe("video/webm");
+    expect(await blob?.text()).toBe("video");
+  });
+
   it("limits browser recordings to 60 seconds", () => {
     expect(MAX_WEBCAM_RECORDING_SECONDS).toBe(60);
   });

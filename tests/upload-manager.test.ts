@@ -6,6 +6,7 @@ describe("global upload manager state", () => {
   it("keeps a batch active while at least one file is queued or uploading", () => {
     expect(isUploadInProgress([{ state: "QUEUED" }, { state: "COMPLETED" }])).toBe(true);
     expect(isUploadInProgress([{ state: "UPLOADING" }])).toBe(true);
+    expect(isUploadInProgress([{ state: "FINALIZING" }])).toBe(true);
     expect(isUploadInProgress([{ state: "COMPLETED" }, { state: "ERROR" }])).toBe(false);
   });
 
