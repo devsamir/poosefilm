@@ -62,9 +62,9 @@ function isMissingFfmpegError(error: unknown) {
   return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "ENOENT");
 }
 
-async function transcodeWebmToMp4(sourceKey: string, outputKey: string) {
+async function transcodeToMp4(sourceKey: string, outputKey: string) {
   const temporaryDirectory = await mkdtemp(`${tmpdir()}/poosefilm-video-`);
-  const inputPath = `${temporaryDirectory}/input.webm`;
+  const inputPath = `${temporaryDirectory}/input`;
   const outputPath = `${temporaryDirectory}/output.mp4`;
 
   try {
@@ -73,7 +73,7 @@ async function transcodeWebmToMp4(sourceKey: string, outputKey: string) {
       await execFileAsync(process.env.FFMPEG_PATH || "ffmpeg", buildFfmpegArguments(inputPath, outputPath), { maxBuffer: 10 * 1024 * 1024, windowsHide: true });
     } catch (error) {
       if (isMissingFfmpegError(error)) throw new Error("FFmpeg belum terpasang atau tidak ada di PATH server.");
-      console.error("Konversi WebM gagal:", sourceKey, error instanceof Error ? error.message.slice(-2000) : error);
+      console.error("Konversi video ke MP4 gagal:", sourceKey, error instanceof Error ? error.message.slice(-2000) : error);
       throw new Error("Video gagal dikonversi ke MP4.");
     }
 
@@ -89,22 +89,23 @@ type OrderUpload = { orderCode: string; key: string; originalName: string; conte
 type UploadOrder = NonNullable<Awaited<ReturnType<typeof getOrderByCode>>>;
 
 async function completeVideoFile(input: OrderUpload, order: UploadOrder) {
-  const convert = input.contentType === "video/webm";
-  const storageKey = convert ? `${input.key}.mp4` : input.key;
-  const existing = order.files.find((file) => file.storageKey === storageKey);
+  const needsConversion = input.contentType !== "video/mp4" || !input.originalName.trim().toLowerCase().endsWith(".mp4");
+  const storageKey = needsConversion ? `${input.key}.mp4` : input.key;
+  // Older uploads may already be attached to the order under the source key.
+  const existing = order.files.find((file) => file.storageKey === storageKey || file.storageKey === input.key);
   if (existing) return existing;
 
   try {
     let sizeBytes = input.sizeBytes;
-    if (convert) sizeBytes = await transcodeWebmToMp4(input.key, storageKey);
+    if (needsConversion) sizeBytes = await transcodeToMp4(input.key, storageKey);
     else await assertObjectExists(storageKey);
 
     const file = await prisma.$transaction(async (transaction) => {
       const result = await transaction.orderFile.create({
         data: {
           orderId: order.id, storageKey, sizeBytes: BigInt(sizeBytes), sortOrder: order.files.length,
-          originalName: convert ? toMp4FileName(input.originalName) : input.originalName.trim(),
-          contentType: convert ? "video/mp4" : input.contentType, mediaType: "VIDEO",
+          originalName: toMp4FileName(input.originalName),
+          contentType: "video/mp4", mediaType: "VIDEO",
         },
       });
       if (order.status === "WAITING_UPLOAD") {
@@ -112,8 +113,8 @@ async function completeVideoFile(input: OrderUpload, order: UploadOrder) {
       }
       return result;
     });
-    if (convert) {
-      await deleteObjectIfPresent(input.key).catch((error) => console.error("Gagal membersihkan video WebM sementara dari R2:", error));
+    if (needsConversion) {
+      await deleteObjectIfPresent(input.key).catch((error) => console.error("Gagal membersihkan video sementara dari R2:", error));
     }
     return file;
   } catch (error) {

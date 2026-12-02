@@ -18,11 +18,16 @@ const saved = { id: 17, storageKey: input.key + ".mp4" };
 
 beforeEach(() => vi.resetAllMocks());
 
-it.each(["video/webm", "video/mp4"])("returns the original file after a lost %s completion response", async (contentType) => {
-  const storageKey = contentType === "video/webm" ? saved.storageKey : input.key;
-  const file = { ...saved, storageKey };
+it.each([
+  ["webcam.webm", "video/webm", "uuid-webcam.webm.mp4"],
+  ["clip.MOV", "video/quicktime", "uuid-clip.MOV.mp4"],
+  ["existing.mov", "video/quicktime", "uuid-existing.mov"],
+  ["clip.mp4", "video/mp4", "uuid-clip.mp4"],
+])("returns the saved file after a lost completion response for %s", async (originalName, contentType, savedKey) => {
+  const key = `orders/PB/uuid-${originalName}`;
+  const file = { id: 17, storageKey: `orders/PB/${savedKey}` };
   getOrderByCode.mockResolvedValue({ ...order, files: [file] });
-  expect(await completeOrderFile({ ...input, contentType }, user)).toEqual(file);
+  expect(await completeOrderFile({ ...input, key, originalName, contentType }, user)).toEqual(file);
   expect(r2.assertObjectExists).not.toHaveBeenCalled();
   expect(r2.getObjectBuffer).not.toHaveBeenCalled();
 });
@@ -42,8 +47,47 @@ it("propagates storage errors when no completed file exists", async () => {
   await expect(completeOrderFile(input, user)).rejects.toThrow("storage offline");
 });
 
+it("keeps a native MP4 upload in place without re-encoding", async () => {
+  const key = "orders/PB/uuid-camera.MP4";
+  getOrderByCode.mockResolvedValue(order);
+  const create = vi.fn(({ data }) => ({ ...data, id: 17 }));
+  transaction.mockImplementation((work) => work({ orderFile: { create } }));
+
+  const file = await completeOrderFile({ ...input, key, originalName: "camera.MP4", contentType: "video/mp4" }, user);
+  expect(file).toMatchObject({ originalName: "camera.mp4", contentType: "video/mp4", storageKey: key, sizeBytes: BigInt(input.sizeBytes) });
+  expect(r2.assertObjectExists).toHaveBeenCalledWith(key);
+  expect(r2.getObjectBuffer).not.toHaveBeenCalled();
+  expect(r2.deleteObjectIfPresent).not.toHaveBeenCalled();
+});
+
 const ffmpeg = process.env.FFMPEG_PATH || "ffmpeg";
 const hasFfmpeg = spawnSync(ffmpeg, ["-version"], { windowsHide: true }).status === 0;
+
+it.skipIf(!hasFfmpeg).each(["video/quicktime", "video/mp4"])("delivers a MOV upload reported as %s as an MP4 with audio", async (contentType) => {
+  const source = execFileSync(ffmpeg, [
+    "-v", "error", "-f", "lavfi", "-i", "color=size=64x96", "-f", "lavfi", "-i", "sine",
+    "-t", "0.2", "-c:v", "mpeg4", "-c:a", "aac", "-movflags", "+frag_keyframe+empty_moov", "-f", "mov", "pipe:1",
+  ], { windowsHide: true });
+  expect(source.toString("ascii", 8, 12)).toBe("qt  ");
+  const key = "orders/PB/uuid-clip.MOV";
+  getOrderByCode.mockResolvedValue(order);
+  r2.getObjectBuffer.mockResolvedValue(source);
+  r2.deleteObjectIfPresent.mockResolvedValue(undefined);
+  const create = vi.fn(({ data }) => ({ ...data, id: 17 }));
+  transaction.mockImplementation((work) => work({ orderFile: { create } }));
+
+  const file = await completeOrderFile({ ...input, key, originalName: "clip.MOV", contentType, sizeBytes: source.length }, user);
+  expect(file).toMatchObject({ originalName: "clip.mp4", contentType: "video/mp4", storageKey: key + ".mp4" });
+  const [stored] = r2.putObject.mock.calls[0];
+  expect(stored.key).toBe(file.storageKey);
+  expect(stored.contentType).toBe("video/mp4");
+  expect(file.sizeBytes).toBe(BigInt(stored.body.length));
+  expect(stored.body.toString("ascii", 4, 12)).toBe("ftypisom");
+  execFileSync(ffmpeg, ["-v", "error", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"], {
+    input: stored.body, windowsHide: true,
+  });
+  expect(r2.deleteObjectIfPresent).toHaveBeenCalledWith(key);
+});
 
 it.skipIf(!hasFfmpeg)("converts a portrait WebM and removes its source only after recording the MP4 in the order", async () => {
   const source = execFileSync(ffmpeg, [
